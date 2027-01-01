@@ -3,18 +3,17 @@
 You need Python 3.8+ and a browser. No packages to install.
 Keep `server.py` and `index.html` in the same folder.
 
-## Option A: Claude API
-Create a key in the Claude Console (API use is billed separately from a claude.ai plan).
+## Option A: Free API
+Create a key in the Groq.
 
-Linux / macOS:
-
-    export ANTHROPIC_API_KEY="your-key"
+### Linux: 
+    python -m venv .venv
+    source .venv/bin/activate
     python3 server.py
 
-Windows PowerShell:
+you might need to install dotenv in your virtual environment so add this after step 2 : \
+        ``` pip install python-dotenv```
 
-    $env:ANTHROPIC_API_KEY="your-key"
-    python server.py
 
 ## Option B: Ollama (free, code stays on your machine)
 Install Ollama, then:

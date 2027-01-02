@@ -317,7 +317,7 @@ def main():
     server = make_server(llm.Client(cfg), cfg, HERE / "data",
                          int(os.environ.get("PORT", "8000")))
     if not cfg.ready:
-        print("No model configured: saved descriptions can be read, nothing new generated. See .env.example.")
+        print("No model configured: saved descriptions can be read, nothing new generated.")
     print(
         f"Open http://localhost:{server.server_port}  (using {cfg.provider}: {cfg.model})")
     server.serve_forever()

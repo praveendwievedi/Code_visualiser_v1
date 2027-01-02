@@ -1,149 +1,327 @@
 #!/usr/bin/env python3
-"""Run Code Flow Visualiser locally. Standard library only.
-
-Groq:    GROQ_API_KEY=... python3 server.py
-Ollama:  OLLAMA_MODEL=qwen2.5-coder:7b python3 server.py   (code stays on your machine)
-"""
-import json, os, re, urllib.error, urllib.request
-from dotenv import load_dotenv
+"""Run Code Flow Visualiser locally: python3 server.py (settings come from .env, see .env.example)."""
+import json
+import os
+import threading
+from collections import defaultdict
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-load_dotenv(Path(__file__).with_name(".env"))
+from dotenv import load_dotenv
 
-env_path = Path(__file__).with_name(".env")
-print("Looking for:", env_path)
-print("File exists:", env_path.exists())
-print("Loaded:", load_dotenv(env_path, override=True))
+import llm
+from store import Store, digest
 
-# KEY = os.getenv("GROQ_API_KEY", "")
-# print("Key length:", len(KEY))   # never print the key itself
+HERE = Path(__file__).parent
+MAX_BODY = 30_000_000
+STATUS = {"bad_request": 400, "not_configured": 400,
+          "prompt_too_large": 413, "rate_limited": 429}
 
-PORT = int(os.environ.get("PORT", "8000"))
-KEY = os.getenv("GROQ_API_KEY")
-print("Key length:", KEY)
-MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b")
-# Tokens per minute your Groq plan allows (free plan: 8000).
-TPM = int(os.environ.get("GROQ_TPM", "8000"))
-OLLAMA = os.environ.get("OLLAMA_MODEL", "")
-PAGE = Path(__file__).with_name("index.html")
 
-# Stands in for the claude.ai feature the hosted page uses.
-SHIM = """<script>
-window.claude={use:async()=>({json:async(prompt,opts={})=>{
-  let res;
-  try{res=await fetch("/api",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({prompt}),signal:opts.signal})}
-  catch(e){throw{code:e.name==="AbortError"?"cancelled":"upstream_error"}}
-  const body=await res.json();
-  if(!res.ok)throw{code:body.code};
-  return body.result;
-}})};
-</script>
-"""
+def need(ok, what):
+    if not ok:
+        raise ValueError(what)
 
-def post(url, payload, headers):
-    req = urllib.request.Request(url, json.dumps(payload).encode(),
-                                 {"content-type": "application/json", **headers})
-    with urllib.request.urlopen(req, timeout=600) as res:
-        return json.load(res)
 
-class TooLarge(Exception):
-    pass
+def text_field(body, key):
+    need(isinstance(body.get(key), str), f"{key} must be text")
+    return body[key]
 
-def tokens(text):
-    return len(text) // 3  # rough, errs on the high side
 
-def shrink(prompt):
-    """For a line explanation, send only the code around the chosen lines."""
-    head, mark, code = prompt.partition("=== FILE ===\n")
-    picked = re.search(r"Explain only lines (\d+) to (\d+)", head)
-    if not (mark and picked) or tokens(prompt) <= TPM // 2:
-        return prompt
-    first, last = int(picked[1]), int(picked[2])
-    keep = []
-    for line in code.split("\n"):
-        number = line.split("|", 1)[0]
-        if number.isdigit() and first - 40 <= int(number) <= last + 40:
-            keep.append(line)
-    return head + mark + "\n".join(keep)
+def warned(response, warnings):
+    """Add "warning": {code, message} for problems that did not stop the request."""
+    if warnings:
+        response["warning"] = {"code": warnings[0][0],
+                               "message": " ".join(m for _, m in warnings)}
+    return response
 
-def ask(prompt):
-    """Send the prompt to the model and return its text."""
-    if OLLAMA:
-        data = post("http://127.0.0.1:11434/api/chat", {
-            "model": OLLAMA, "stream": False, "format": "json",
-            "options": {"num_ctx": 32768},
-            "messages": [{"role": "user", "content": prompt}]}, {})
-        return data["message"]["content"]
-    prompt = shrink(prompt)
-    # Groq counts the prompt and the reply budget against one limit.
-    room = TPM - tokens(prompt) - 300
-    if room < 1500:
-        raise TooLarge(f"about {tokens(prompt)} prompt tokens, limit {TPM} per request")
-    payload = {"model": MODEL, "max_completion_tokens": min(room, 16000),
-               "response_format": {"type": "json_object"},
-               "messages": [{"role": "user", "content": prompt}]}
-    if "gpt-oss" in MODEL:
-        payload["reasoning_effort"] = "low"
-    data = post("https://api.groq.com/openai/v1/chat/completions", payload,
-                {"authorization": f"Bearer {KEY}",
-                 # Groq's firewall rejects Python's default user agent.
-                 "user-agent": "code-flow-visualiser/1.0"})
-    choice = data["choices"][0]
-    if choice.get("finish_reason") == "length":
-        raise ValueError("reply was cut off, try a smaller file")
-    return choice["message"]["content"]
 
-def parse(text):
-    match = re.search(r"\{.*\}", text, re.S)
-    if not match:
-        raise ValueError("no JSON in the reply")
-    return json.loads(match.group())
+def upload_root(body):
+    """The upload id is stateless, so it still works after a restart: 'f' or 'd/<folder>'."""
+    upload = text_field(body, "upload")
+    need(upload == "f" or upload.startswith("d/"),
+         "unknown upload, please upload again")
+    return None if upload == "f" else upload[2:]
+
+
+def clean_analysis(analysis, path):
+    """Make sure the model's reply has the shape the store relies on."""
+    if not isinstance(analysis, dict) or not isinstance(analysis.get("functions"), list):
+        raise llm.LLMError(
+            "invalid_json", "The model's reply was not a usable analysis.")
+    out = {"summary": str(analysis.get("summary", "")),
+           "scenario": str(analysis.get("scenario", ""))}
+    for key in ("state", "steps", "lines"):
+        value = analysis.get(key)
+        out[key] = [x for x in value if isinstance(
+            x, dict)] if isinstance(value, list) else []
+    out["functions"], seen = [], set()
+    for entry in analysis["functions"]:
+        if not isinstance(entry, dict) or not str(entry.get("name") or "").strip():
+            continue
+        base = name = str(entry["name"]).strip()
+        n = 1
+        while name in seen:
+            n += 1
+            name = f"{base}_{n}"
+        seen.add(name)
+        out["functions"].append({**entry, "name": name, "file": path})
+    return out
+
+
+class App:
+    def __init__(self, client, cfg, data_dir):
+        self.client, self.cfg, self.store = client, cfg, Store(data_dir)
+        # stops two requests paying for the same work
+        self.busy = defaultdict(threading.Lock)
+
+    def status(self):
+        return {"ready": bool(self.cfg.ready), "provider": self.cfg.provider, "model": self.cfg.model}
+
+    def upload(self, body):
+        root, files = body.get("root"), body.get("files")
+        need(isinstance(files, list) and files and all(isinstance(f, dict)
+             for f in files), "no files")
+        files = {text_field(f, "path"): text_field(f, "text") for f in files}
+        need(len(files) == len(body["files"]), "the same path appears twice")
+        need(root is None or isinstance(root, str), "root must be text")
+        loose = root is None and len(files) > 1
+        if loose:
+            root = "files"
+        folders = {path: self.store.file_dir(root, path) for path in files}
+        need(len({str(f).lower() for f in folders.values()})
+             == len(files), "two paths share one folder")
+        upload = "f" if root is None else "d/" + root
+        with self.busy[upload]:
+            return self._upload(upload, root, files, folders, loose)
+
+    def _upload(self, upload, root, files, folders, loose):
+        store = self.store
+        with store.lock:
+            warnings = [w for folder in folders.values()
+                        for w in store.repair(folder)]
+        hashes = {path: digest(text) for path, text in files.items()}
+        set_hash = digest(json.dumps(sorted(hashes.items())))
+        saved = {path: store.overview(folders[path]) for path in files}
+        changed = {p for p in files if saved[p].get("brief_hash") != hashes[p]}
+        top = saved[next(iter(files))] if root is None else store.read(
+            store.root_file(root)) or {}
+        calls, stale = 0, changed or top.get("set_hash") != set_hash
+        # "files" is shared by unrelated selections, so its old overview is never built on.
+        overview = "" if loose and stale else top.get("overview", "")
+
+        if stale:
+            # With an older folder overview, only the changed files need sending.
+            send = [{"path": p, "text": t}
+                    for p, t in files.items() if p in changed or not overview]
+            result = {"overview": overview}
+            try:
+                if send:
+                    name = root if root is not None else next(iter(files))
+                    previous = {"previous": overview} if len(
+                        send) < len(files) else {}
+                    result, calls = self.client.describe(
+                        name, send, **previous)
+            except llm.LLMError as e:
+                calls = getattr(e, "calls", 0)
+                warnings.append((e.code, str(e.message)))
+            else:
+                briefs = result.get("files") or {}
+                skipped = [
+                    p for p in files if p in changed and not briefs.get(p)]
+                if skipped:
+                    warnings.append(
+                        ("invalid_json", f"No description came back for: {', '.join(skipped)}."))
+                overview = str(result.get("overview") or "") or overview
+                complete = bool(result.get("overview")) and not skipped
+                self._save_briefs(root, folders, hashes, changed, briefs, overview,
+                                  set_hash if complete else None, saved)
+
+        listing = [{"path": p, "brief": saved[p].get("brief", ""),
+                    "opened": store.load_analysis(folders[p], hashes[p]) is not None} for p in files]
+        return self.scrubbed(warned({"upload": upload, "overview": overview, "files": listing,
+                                     "calls": calls}, warnings))
+
+    def _save_briefs(self, root, folders, hashes, changed, briefs, overview, set_hash, saved):
+        store = self.store
+        with store.lock:
+            for path, folder in folders.items():
+                data = saved[path] = store.overview(folder)
+                data["path"] = path
+                if path in changed:
+                    data["brief"] = str(briefs.get(path) or "")
+                    data.pop("brief_hash", None)
+                    if data["brief"]:  # without one, try again next upload
+                        data["brief_hash"] = hashes[path]
+                if root is None:
+                    data["overview"] = overview
+                    data.pop("set_hash", None)
+                    if set_hash:
+                        data["set_hash"] = set_hash
+                store.save_overview(folder, data)
+            if root is not None:
+                top = {"overview": overview, "files": {
+                    p: saved[p].get("brief", "") for p in folders}}
+                if set_hash:
+                    top["set_hash"] = set_hash
+                store.save_root(root, top)
+
+    def scrub(self, message):
+        key = self.cfg.api_key
+        return message.replace(key, "***") if key else message
+
+    def scrubbed(self, response):
+        if "warning" in response:
+            response["warning"]["message"] = self.scrub(
+                response["warning"]["message"])
+        return response
+
+    def open(self, body):
+        root, path, text = upload_root(body), text_field(
+            body, "path"), text_field(body, "text")
+        scenario, retrace = str(body.get("scenario")
+                                or ""), body.get("retrace") is True
+        folder, sha, store = self.store.file_dir(
+            root, path), digest(text), self.store
+        with self.busy[str(folder)]:
+            with store.lock:
+                warnings = store.repair(folder)
+                analysis = store.load_analysis(folder, sha)
+            cached, calls = analysis is not None and not retrace, 0
+            if analysis is None:
+                reply, calls = self.client.analyse(path, text, scenario)
+                with store.lock:
+                    store.save_analysis(folder, path, sha,
+                                        clean_analysis(reply, path))
+            elif retrace:  # only the walkthrough is redone
+                reply, calls = self.client.trace(path, text, scenario)
+                if not isinstance(reply, dict) or not isinstance(reply.get("steps"), list):
+                    raise llm.LLMError(
+                        "invalid_json", "The model's reply had no steps.")
+                with store.lock:
+                    store.save_trace(folder, {"scenario": str(reply.get("scenario", "")),
+                                              "steps": [s for s in reply["steps"] if isinstance(s, dict)]})
+            with store.lock:
+                if not cached:
+                    analysis = store.load_analysis(folder, sha)
+                return self.scrubbed(warned({"cached": cached, "calls": calls, "analysis": analysis,
+                                             "qa": store.qa(folder)}, warnings))
+
+    def ask(self, body):
+        root, path, text = upload_root(body), text_field(
+            body, "path"), text_field(body, "text")
+        question, function = text_field(
+            body, "question").strip(), body.get("function")
+        first, last = body.get("from"), body.get("to")
+        need(question, "the question is empty")
+        need(function is None or isinstance(
+            function, str), "function must be text")
+        need(type(first) is int and type(last) is int,
+             "from and to must be line numbers")
+        folder = self.store.file_dir(root, path)
+        with self.store.lock:
+            warnings = self.store.repair(folder)
+            file, data = self.store.target(folder, function)
+            context = [self.store.overview(folder).get("brief", "")]
+            if file:
+                context.append(json.dumps(data.get("entry", {}))[:1500])
+            context += [f"Q: {e['question']}\nA: {e['answer']}"[:600]
+                        for e in data.get("qa", [])[-3:]]
+        answer, calls = self.client.ask(path, text, first, last, function, question,
+                                        "\n".join(filter(None, context)))
+        if not answer.strip():
+            raise llm.LLMError(
+                "upstream_error", "The model returned an empty answer.")
+        entry = {"function": function, "from": first, "to": last,
+                 "time": datetime.now().astimezone().isoformat(" ", "seconds"),
+                 "question": question, "answer": answer}
+        try:
+            self.store.add_qa(folder, path, entry)
+        except OSError as e:  # the answer is paid for, so it is still returned
+            warnings.insert(0, ("storage_error", f"The answer could not be saved to data/ ({e.strerror}). "
+                                "Copy it if you want to keep it."))
+        return self.scrubbed(warned({"entry": entry, "calls": calls}, warnings))
+
 
 class Handler(BaseHTTPRequestHandler):
     def send(self, status, body, kind="application/json"):
-        self.send_response(status)
-        self.send_header("Content-Type", kind + "; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", kind + "; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except ConnectionError:  # the browser stopped waiting
+            self.close_connection = True
+
+    def reply(self, status, data):
+        self.send(status, json.dumps(data).encode())
+
+    def fail(self, code, message, status=None):
+        message = self.server.app.scrub(message)
+        print("Error:", code, message)
+        self.reply(status or STATUS.get(code, 502), {
+                   "code": code, "message": message})
 
     def local(self):
-        return self.headers.get("Host") in (f"localhost:{PORT}", f"127.0.0.1:{PORT}")
+        port = self.server.server_port
+        return self.headers.get("Host") in (f"localhost:{port}", f"127.0.0.1:{port}")
 
     def do_GET(self):
-        if not self.local() or self.path != "/":
-            return self.send(404, b"Not found", "text/plain")
-        html = PAGE.read_text(encoding="utf-8").replace("<script>", SHIM + "<script>", 1)
-        who = "Ollama on this machine" if OLLAMA else "Groq using your API key"
-        html = html.replace("sends your code to Claude on your account", "sends your code to " + who)
-        html = html.replace("Claude", "the AI model")
-        self.send(200, html.encode(), "text/html")
+        if self.local() and self.path == "/":
+            return self.send(200, (HERE / "index.html").read_bytes(), "text/html")
+        if self.local() and self.path == "/api/status":
+            return self.reply(200, self.server.app.status())
+        self.send(404, b"Not found", "text/plain")
 
     def do_POST(self):
         # The JSON content type stops other websites from calling this server.
-        if not self.local() or self.path != "/api" or self.headers.get("Content-Type") != "application/json":
-            return self.send(403, b'{"code":"upstream_error"}')
+        if not self.local() or self.headers.get("Content-Type") != "application/json":
+            return self.fail("forbidden", "Request refused.", 403)
+        app = self.server.app
+        action = {"/api/upload": app.upload, "/api/open": app.open,
+                  "/api/ask": app.ask}.get(self.path)
+        if not action:
+            return self.fail("not_found", "No such address.", 404)
         try:
-            length = int(self.headers["Content-Length"])
-            prompt = json.loads(self.rfile.read(length))["prompt"]
-            self.send(200, json.dumps({"result": parse(ask(prompt))}).encode())
-        except urllib.error.HTTPError as e:
-            print("API error:", e.code, e.read().decode(errors="replace"))
-            code = {429: "rate_limited", 413: "prompt_too_large"}.get(e.code, "upstream_error")
-            self.send(502, json.dumps({"code": code}).encode())
-        except TooLarge as e:
-            print("Too large:", e)
-            self.send(502, b'{"code":"prompt_too_large"}')
+            length = int(self.headers.get("Content-Length") or 0)
+            need(0 < length <= MAX_BODY, "the upload is empty or too big")
+            body = json.loads(self.rfile.read(length))
+            need(isinstance(body, dict), "the request must be a JSON object")
+            self.reply(200, action(body))
+        except llm.LLMError as e:
+            self.fail(e.code, str(e.message))
         except ValueError as e:
-            print("Bad reply:", e)
-            self.send(502, b'{"code":"invalid_json"}')
+            self.fail("bad_request", str(e))
+        except ConnectionError:
+            self.close_connection = True
+        except OSError as e:
+            self.fail("storage_error",
+                      f"Could not read or write data/: {e.strerror}")
         except Exception as e:
-            print("Error:", repr(e))
-            self.send(502, b'{"code":"upstream_error"}')
+            # The detail could hold request headers, so only the type is shown.
+            self.fail("upstream_error",
+                      f"Unexpected error ({type(e).__name__}).")
+
+
+def make_server(client, cfg, data_dir, port):
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server.app = App(client, cfg, data_dir)
+    return server
+
+
+def main():
+    load_dotenv(HERE / ".env", override=True)
+    cfg = llm.load_config(os.environ)
+    server = make_server(llm.Client(cfg), cfg, HERE / "data",
+                         int(os.environ.get("PORT", "8000")))
+    if not cfg.ready:
+        print("No model configured: saved descriptions can be read, nothing new generated. See .env.example.")
+    print(
+        f"Open http://localhost:{server.server_port}  (using {cfg.provider}: {cfg.model})")
+    server.serve_forever()
+
 
 if __name__ == "__main__":
-    if not (KEY or OLLAMA):
-        raise SystemExit("Set GROQ_API_KEY or OLLAMA_MODEL first. See README.md.")
-    print(f"Open http://localhost:{PORT}  (using {OLLAMA or MODEL})")
-    ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+    main()

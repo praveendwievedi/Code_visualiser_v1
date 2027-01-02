@@ -1,27 +1,36 @@
 # Code Flow Visualiser (local)
 
-You need Python 3.8+ and a browser. No packages to install.
-Keep `server.py` and `index.html` in the same folder.
+Needs Python 3.9+ and a browser.
 
-## Option A: Free API
-Create a key in the Groq.
-
-### Linux: 
-    python -m venv .venv
+## Setup (Linux)
+    python3 -m venv .venv
     source .venv/bin/activate
+    pip install -r requirements.txt
+    cp .env.example .env      # only if you don't already have a .env
     python3 server.py
 
-you might need to install dotenv in your virtual environment so add this after step 2 : \
-        ``` pip install python-dotenv```
+Open http://localhost:8000. Stop with Ctrl+C.
 
+## Model settings (.env)
+Your existing GROQ_API_KEY / GROQ_MODEL / GROQ_TPM or OLLAMA_MODEL settings still work.
+For another provider set LLM_PROVIDER, LLM_BASE_URL, LLM_MODEL, LLM_API_KEY, LLM_TPM (see .env.example).
+Values in .env override ones typed on the command line (for example PORT).
 
-## Option B: Ollama (free, code stays on your machine)
-Install Ollama, then:
+## When the model is called
+- Upload: short descriptions of the folder and files (large folders take several calls).
+- First click on a file: its function docs, flow and line explanations (large files take several calls).
+- "Ask" and "Trace this input again": only when you click them.
+- Opening a saved file, Explain, Why needed: no call.
 
-    ollama pull qwen2.5-coder:7b
-    OLLAMA_MODEL=qwen2.5-coder:7b python3 server.py
+## data/
+Saved answers are in data/ beside server.py, one folder per uploaded file with overview.md and one
+.md per function. Your questions are kept under "Notes / Q&A" with the time.
+Don't hand-edit these files: the app rewrites them and edits can be lost.
 
-A small local model is less accurate than Claude, especially for the full walkthrough.
+## Tests
+    python3 -m unittest discover -s tests
 
-Then open http://localhost:8000. Stop the server with Ctrl+C.
-If port 8000 is busy: `PORT=8001 python3 server.py`.
+## Known limits
+- Loose files: adding a second file to a single one moves the set to data/files/, so the first is analysed again.
+- Two functions with the same name that swap places can swap their saved Q&A.
+- Very large folders (about 150 or more files on Groq's free plan) are refused before any call.
